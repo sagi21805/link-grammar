@@ -221,7 +221,7 @@ static void process_linkages(Sentence sent, extractor_t* pex,
 			partial_init_linkage(sent, lkg, sent->length);
 			need_init = false;
 		}
-		extract_links(pex, lkg);
+		if (!extract_links(pex, lkg)) break; /* No more linkages. */
 		compute_link_names(lkg, sent->string_set);
 
 		if (verbosity_level(+D_PL))

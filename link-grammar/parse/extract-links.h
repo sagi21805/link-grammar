@@ -25,7 +25,7 @@ bool build_parse_set(extractor_t*, Sentence,
                      fast_matcher_t*, count_context_t*,
                      unsigned int null_count, Parse_Options);
 
-void extract_links(extractor_t*, Linkage);
+bool extract_links(extractor_t*, Linkage);
 
 void mark_used_disjuncts(extractor_t *, bool *);
 

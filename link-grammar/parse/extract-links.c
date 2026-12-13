@@ -21,6 +21,7 @@
 
 #include "connectors.h"
 #include "count.h"
+#include "dict-common/dict-common.h"   // IS_GENERATION
 #include "disjunct-utils.h"             // Disjunct
 #include "extract-links.h"
 #include "fast-match.h"
@@ -37,6 +38,7 @@
 #endif
 
 typedef struct Parse_choice_struct Parse_choice;
+typedef struct Kbest_s Kbest;
 
 /* Parse_choice records a parse of the word range set[0]->lw to
  * set[1]->rw, when the middle disjunct md is of word set[0]->rw
@@ -69,6 +71,7 @@ struct Parse_set_struct
 	uint8_t        null_count; /* number of island words */
 
 	count_t count;             /* The number of ways to parse. */
+	Kbest          *kb;        /* Lazy k-best state; see kbest_get(). */
 #ifdef RECOUNT
 	count_t recount;  /* Exactly the same as above, but counted at a later stage. */
 	count_t cut_count;  /* Count only low-cost parses, i.e. below the cost cutoff */
@@ -98,9 +101,48 @@ struct extractor_s
 	Pool_desc *    Parse_choice_pool;
 	bool           islands_ok;
 
+	/* Extract linkages in cost order rather than randomly, when there
+	 * are more than the linkage limit. See kbest_get(). */
+	bool           cost_order;
+	Kbest *        kb_list;           /* Every Kbest, for free_extractor() */
+
 	/* thread-safe random number state */
 	unsigned int rand_state;
 };
+
+/* The ranking key of a derivation, in the order VDAL_compare_linkages()
+ * ranks the linkages of one null count: disjunct cost, then link length.
+ * The cost is in millionths, so that sums are exact and don't depend on
+ * the order in which they are added. */
+typedef struct
+{
+	int64_t dis;
+	int32_t len;
+} Metric;
+
+/* One derivation of a Parse_set: the choice pc, the j0'th best
+ * derivation of pc->set[0] and the j1'th best of pc->set[1]. */
+typedef struct
+{
+	Metric m;                 /* The total, over the whole derivation. */
+	Parse_choice *pc;         /* NULL for a set that has no choices. */
+	uint32_t ord;             /* The position of pc in the set's list. */
+	uint32_t j0, j1;
+} Deriv;
+
+/* The lazy k-best state of one Parse_set.
+ * See Huang & Chiang, "Better k-best Parsing" (2005), algorithm 3. */
+struct Kbest_s
+{
+	Deriv *found;             /* The best derivations so far, best first. */
+	uint32_t nfound, szfound;
+	Deriv *heap;              /* The candidates, a binary min-heap. */
+	uint32_t nheap, szheap;
+	bool last_expanded;       /* Successors of found[nfound-1] pushed? */
+	Kbest *next;              /* The next in extractor_s::kb_list. */
+};
+
+static void free_kbest_list(extractor_t *);
 
 /**
  * The first thing we do is we build a data structure to represent the
@@ -277,6 +319,7 @@ void free_extractor(extractor_t * pex)
 #endif /* DEBUG_X_TABLE */
 
 	pex->parse_set = NULL;
+	free_kbest_list(pex);
 
 	xfree((void *) pex->x_table, pex->x_table_size * sizeof(Pset_bucket*));
 	pex->x_table_size = 0;
@@ -365,6 +408,7 @@ static Pset_bucket * x_table_store(int lw, int rw,
 	n->set.count = 0;
 	n->set.first = NULL;
 	n->set.num_pc = 0;
+	n->set.kb = NULL;
 
 	n->next = *t;
 	*t = n;
@@ -786,6 +830,8 @@ bool build_parse_set(extractor_t* pex, Sentence sent,
 {
 	pex->words = sent->word;
 	pex->islands_ok = opts->islands_ok;
+	/* Generation wants a random sample of the sentences it can build. */
+	pex->cost_order = !IS_GENERATION(sent->dict);
 
 	pex->parse_set =
 		mk_parse_set(mchxt, ctxt, -1,
@@ -949,15 +995,252 @@ static void list_random_links(Linkage lkg, unsigned int *rand_state,
 	list_random_links(lkg, rand_state, pc->set[1]);
 }
 
+/* ======================================================================
+ * Cost-ordered extraction.
+ *
+ * A linkage is one walk through the parse-set: one Parse_choice in each
+ * set it reaches. The root set covers the whole sentence, and each choice
+ * splits its range at its middle word, so every word is the middle word
+ * of exactly one choice of the walk. A linkage's disjunct cost is the sum
+ * of its chosen disjuncts' costs (compute_disjunct_cost() in score.c),
+ * and each link is issued by one choice, so both the disjunct cost and
+ * the link length are sums of one term per choice (choice_metric()).
+ *
+ * With sums, the best derivation of a set is its cheapest choice on top
+ * of the best derivations of the choice's two sets, and the k best
+ * derivations can be found lazily, one at a time (kbest_get()).
+ * See Huang & Chiang, "Better k-best Parsing" (2005), algorithm 3.
+ */
+
+/** A total order on derivations: the metric, then fixed tie-breaks. */
+static int deriv_cmp(const Deriv *a, const Deriv *b)
+{
+	if (a->m.dis != b->m.dis) return (a->m.dis < b->m.dis) ? -1 : 1;
+	if (a->m.len != b->m.len) return (a->m.len < b->m.len) ? -1 : 1;
+	if (a->ord != b->ord) return (a->ord < b->ord) ? -1 : 1;
+	if (a->j0 != b->j0) return (a->j0 < b->j0) ? -1 : 1;
+	if (a->j1 != b->j1) return (a->j1 < b->j1) ? -1 : 1;
+	return 0;
+}
+
+static void heap_push(Kbest *kb, Deriv d)
+{
+	if (kb->nheap == kb->szheap)
+	{
+		kb->szheap = (kb->szheap == 0) ? 8 : 2 * kb->szheap;
+		kb->heap = realloc(kb->heap, kb->szheap * sizeof(Deriv));
+	}
+
+	uint32_t i = kb->nheap++;
+	while (i > 0)
+	{
+		uint32_t parent = (i - 1) / 2;
+		if (deriv_cmp(&kb->heap[parent], &d) <= 0) break;
+		kb->heap[i] = kb->heap[parent];
+		i = parent;
+	}
+	kb->heap[i] = d;
+}
+
+static Deriv heap_pop(Kbest *kb)
+{
+	Deriv top = kb->heap[0];
+	Deriv last = kb->heap[--kb->nheap];
+
+	uint32_t i = 0;
+	for (;;)
+	{
+		uint32_t child = 2 * i + 1;
+		if (child >= kb->nheap) break;
+		if ((child + 1 < kb->nheap) &&
+		    (deriv_cmp(&kb->heap[child + 1], &kb->heap[child]) < 0))
+			child++;
+		if (deriv_cmp(&last, &kb->heap[child]) <= 0) break;
+		kb->heap[i] = kb->heap[child];
+		i = child;
+	}
+	if (kb->nheap > 0) kb->heap[i] = last;
+	return top;
+}
+
+static void append_found(Kbest *kb, Deriv d)
+{
+	if (kb->nfound == kb->szfound)
+	{
+		kb->szfound = (kb->szfound == 0) ? 4 : 2 * kb->szfound;
+		kb->found = realloc(kb->found, kb->szfound * sizeof(Deriv));
+	}
+	kb->found[kb->nfound++] = d;
+}
+
+static void free_kbest_list(extractor_t *pex)
+{
+	Kbest *next;
+	for (Kbest *kb = pex->kb_list; kb != NULL; kb = next)
+	{
+		next = kb->next;
+		free(kb->found);
+		free(kb->heap);
+		free(kb);
+	}
+	pex->kb_list = NULL;
+}
+
+/**
+ * The metric that the choice \p pc of \p set adds to a linkage.
+ * It follows issue_link() condition by condition, so that it counts
+ * exactly what the linkage will record.
+ */
+static Metric choice_metric(const Parse_choice *pc, const Parse_set *set)
+{
+	Metric m = { 0, 0 };
+	bool chosen = false;
+
+	for (int lr = 0; lr < 2; lr++)
+	{
+		Connector *lc = lr ? get_tracon_by_id(pc->md, pc->r_id, 1) : set->le;
+		if (is_zero_tracon(lc)) continue;
+		chosen = true; /* issue_link() sets the chosen disjunct here. */
+
+		Connector *rc = lr ? set->re : get_tracon_by_id(pc->md, pc->l_id, 0);
+		if (is_zero_tracon(rc)) continue;
+		/* The link issue_link() adds. See cost_for_length() in score.c. */
+		m.len += pc->set[lr]->rw - pc->set[lr]->lw - 1;
+	}
+
+	if (chosen) m.dis = llround((double)pc->md->cost * 1e6);
+	return m;
+}
+
+static bool kbest_get(extractor_t *, Parse_set *, uint32_t, Deriv *);
+
+/**
+ * The derivation (\p pc, \p j0, \p j1) of \p set, if pc's left set has
+ * a j0'th best derivation and its right set has a j1'th best.
+ */
+static bool make_deriv(extractor_t *pex, Parse_set *set, Parse_choice *pc,
+                       uint32_t ord, uint32_t j0, uint32_t j1, Deriv *out)
+{
+	Deriv l, r;
+	if (!kbest_get(pex, pc->set[0], j0, &l)) return false;
+	if (!kbest_get(pex, pc->set[1], j1, &r)) return false;
+
+	Metric c = choice_metric(pc, set);
+	out->m.dis = c.dis + l.m.dis + r.m.dis;
+	out->m.len = c.len + l.m.len + r.m.len;
+	out->pc = pc;
+	out->ord = ord;
+	out->j0 = j0;
+	out->j1 = j1;
+	return true;
+}
+
+/**
+ * Start the k-best state of \p set: one candidate per choice, each on
+ * top of the best derivations of its two sets.
+ */
+static Kbest *kbest_init(extractor_t *pex, Parse_set *set)
+{
+	Kbest *kb = malloc(sizeof(Kbest));
+	memset(kb, 0, sizeof(Kbest));
+	kb->next = pex->kb_list;
+	pex->kb_list = kb;
+	set->kb = kb;
+
+	/* Like list_links(), a set without choices issues no links, and has
+	 * exactly one derivation, which has no successors. */
+	if (set->first == NULL)
+	{
+		Deriv empty = { .m = { 0, 0 }, .pc = NULL, .ord = 0, .j0 = 0, .j1 = 0 };
+		append_found(kb, empty);
+		kb->last_expanded = true;
+		return kb;
+	}
+
+	uint32_t ord = 0;
+	for (Parse_choice *pc = set->first; pc != NULL; pc = pc->next, ord++)
+	{
+		Deriv d;
+		if (make_deriv(pex, set, pc, ord, 0, 0, &d)) heap_push(kb, d);
+	}
+	return kb;
+}
+
+/**
+ * Copy the \p j'th best derivation of \p set into \p out, which may be
+ * NULL. Return false if the set has fewer than j+1 derivations.
+ *
+ * The derivations of one choice form a grid (j0, j1) whose metric never
+ * decreases along either axis. After (j0, j1) is taken, its successors
+ * (j0, j1+1) and, on the j1 == 0 column only, (j0+1, 0) become
+ * candidates. Each cell then has exactly one predecessor, which sorts
+ * before it, so nothing is pushed twice and nothing is missed.
+ */
+static bool kbest_get(extractor_t *pex, Parse_set *set, uint32_t j, Deriv *out)
+{
+	Kbest *kb = (set->kb != NULL) ? set->kb : kbest_init(pex, set);
+
+	while (kb->nfound <= j)
+	{
+		if ((kb->nfound > 0) && !kb->last_expanded)
+		{
+			/* A copy, because pushing can grow the children's arrays. */
+			Deriv d = kb->found[kb->nfound - 1];
+			Deriv n;
+			if (make_deriv(pex, set, d.pc, d.ord, d.j0, d.j1 + 1, &n))
+				heap_push(kb, n);
+			if ((d.j1 == 0) &&
+			    make_deriv(pex, set, d.pc, d.ord, d.j0 + 1, 0, &n))
+				heap_push(kb, n);
+			kb->last_expanded = true;
+		}
+		if (kb->nheap == 0) return false;
+
+		append_found(kb, heap_pop(kb));
+		kb->last_expanded = false;
+	}
+
+	if (out != NULL) *out = kb->found[j];
+	return true;
+}
+
+/**
+ * Like list_links(), but the linkage is the \p j'th best derivation of
+ * \p set, and each set below it is reached with a rank, not an index.
+ */
+static void list_kth_links(Linkage lkg, extractor_t *pex, Parse_set *set,
+                           uint32_t j)
+{
+	Deriv d;
+	bool exists = kbest_get(pex, set, j, &d);
+	assert(exists, "list_kth_links: no derivation %u", j);
+	if (d.pc == NULL) return;
+
+	issue_links_for_choice(lkg, d.pc, set);
+	list_kth_links(lkg, pex, d.pc->set[0], d.j0);
+	list_kth_links(lkg, pex, d.pc->set[1], d.j1);
+}
+
 /**
  * Generate the list of all links of the index'th parsing of the
  * sentence.  For this to work, you must have already called parse, and
  * already built the whole_set.
+ *
+ * A negative index asks for one of more linkages than the linkage
+ * limit. With cost_order, -1 is the best linkage, -2 the next best, and
+ * so on; otherwise it is a random one. Return false if there is no such
+ * linkage.
  */
-void extract_links(extractor_t * pex, Linkage lkg)
+bool extract_links(extractor_t * pex, Linkage lkg)
 {
 	int index = lkg->lifo.index;
-	if (index < 0)
+	if ((index < 0) && pex->cost_order)
+	{
+		uint32_t k = (uint32_t)(-(index + 1));
+		if (!kbest_get(pex, pex->parse_set, k, NULL)) return false;
+		list_kth_links(lkg, pex, pex->parse_set, k);
+	}
+	else if (index < 0)
 	{
 		bool repeatable = false;
 		if (0 == pex->rand_state) repeatable = true;
@@ -971,6 +1254,7 @@ void extract_links(extractor_t * pex, Linkage lkg)
 	else {
 		list_links(lkg, pex->parse_set, index);
 	}
+	return true;
 }
 
 static void mark_used_disjunct(Parse_set *set, bool *disjunct_used)
