@@ -23,6 +23,7 @@
 #include "linkage/sane.h"
 #include "parse.h"
 #include "post-process/post-process.h"
+#include "post-process/pp-structures.h" // Postprocessor_s
 #include "preparation.h"
 #include "prune.h"
 #include "resources.h"
@@ -172,8 +173,15 @@ static void process_linkages(Sentence sent, extractor_t* pex,
 	bool pick_randomly = sent->overflowed ||
 	    (sent->num_linkages_found > (int) opts->linkage_limit);
 
+	/* In cost order (see extract_links()), the cheapest linkages often
+	 * violate a post-processing rule. Post-process each one here, and
+	 * let only the valid ones take a place in the linkage limit. */
+	bool cost_order = pick_randomly && !IS_GENERATION(sent->dict);
+	Postprocessor *pp = sent->postprocessor;
+
 	sent->num_valid_linkages = 0;
 	size_t N_invalid_morphism = 0;
+	size_t N_pp_violations = 0;
 
 	int itry = 0;
 	size_t in = 0;
@@ -257,6 +265,22 @@ static void process_linkages(Sentence sent, extractor_t* pex,
 		if (IS_GENERATION(sent->dict))
 			compute_generated_words(sent, lkg);
 
+		if (cost_order && (NULL != pp))
+		{
+			/* is_long is false: pruning the rules needs a scan of every
+			 * linkage first, which post_process_lkgs() does. */
+			do_post_process(pp, lkg, /*is_long*/false);
+			post_process_free_data(&pp->pp_data);
+			if (NULL != pp->violation)
+			{
+				/* Drop it, and build the next one in its place. */
+				N_pp_violations++;
+				free_linkage(lkg);
+				need_init = true;
+				continue;
+			}
+		}
+
 		need_init = true;
 		in++;
 		if (in >= sent->num_linkages_alloced) break;
@@ -276,6 +300,9 @@ static void process_linkages(Sentence sent, extractor_t* pex,
 		lgdebug(0, "Info: sane_morphism(): %zu of %d linkages had "
 		        "invalid morphology construction\n", N_invalid_morphism,
 		        itry + (itry != maxtries));
+		if (cost_order)
+			lgdebug(0, "Info: %zu linkages in cost order were dropped "
+			        "for P.P. violations\n", N_pp_violations);
 	}
 }
 
