@@ -268,8 +268,12 @@ static void process_linkages(Sentence sent, extractor_t* pex,
 		if (cost_order && (NULL != pp))
 		{
 			/* is_long is false: pruning the rules needs a scan of every
-			 * linkage first, which post_process_lkgs() does. */
+			 * linkage first, which post_process_lkgs() does. The call
+			 * marks the rules pruned, so restore the mark, or
+			 * post_process_lkgs() would never prune them. */
+			bool pruned = pp->q_pruned_rules;
 			do_post_process(pp, lkg, /*is_long*/false);
+			pp->q_pruned_rules = pruned;
 			post_process_free_data(&pp->pp_data);
 			if (NULL != pp->violation)
 			{
