@@ -1165,6 +1165,7 @@ void post_process_lkgs(Sentence sent, Parse_Options opts)
 			Linkage_info *lifo = &lkg->lifo;
 
 			if (lifo->N_violations) continue;
+			if (lifo->pp_checked) continue;
 
 			post_process_scan_linkage(pp, lkg);
 
@@ -1179,6 +1180,14 @@ void post_process_lkgs(Sentence sent, Parse_Options opts)
 		Linkage_info *lifo = &lkg->lifo;
 
 		if (lifo->N_violations) continue;
+		if (lifo->pp_checked)
+		{
+			/* No violation, or it wouldn't have been kept. Score it, which
+			 * the code below otherwise does after post-processing. */
+			N_linkages_post_processed++;
+			linkage_score(lkg, opts);
+			continue;
+		}
 
 		do_post_process(pp, lkg, twopass);
 		post_process_free_data(&pp->pp_data);

@@ -30,6 +30,7 @@ struct Linkage_info_struct
 	short N_violations;
 	short unused_word_cost;
 	short link_cost;
+	bool pp_checked;      /* process_linkages() post-processed it, in cost order. */
 };
 
 /**

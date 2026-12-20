@@ -379,6 +379,7 @@ static void process_linkages(Sentence sent, extractor_t* pex,
 				need_init = true;
 				continue;
 			}
+			lifo->pp_checked = true;
 		}
 
 		need_init = true;
