@@ -158,6 +158,77 @@ static bool optional_word_exists(Sentence sent)
 	return false;
 }
 
+/** splitmix64's finaliser, so a sum of hashes mixes well. */
+static uint64_t mix64(uint64_t z)
+{
+	z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+	z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+	return z ^ (z >> 31);
+}
+
+/**
+ * The links of a linkage as one number, the same whatever order
+ * extract_links() produced them in, since it's a sum of one hash per
+ * link. Each name is hashed by its bytes, not its string-set address,
+ * so the key doesn't depend on where the allocator put it, and the
+ * same input always drops the same linkages.
+ */
+static uint64_t link_set_key(const Linkage lkg)
+{
+	uint64_t key = 0;
+	for (LinkIdx i = 0; i < lkg->num_links; i++)
+	{
+		const Link *l = &lkg->link_array[i];
+		uint64_t h = 14695981039346656037ull;     /* FNV-1a over the name */
+		for (const char *c = l->link_name; *c != '\0'; c++)
+			h = (h ^ (unsigned char)*c) * 1099511628211ull;
+		h ^= ((uint64_t)l->lw << 32) | l->rw;
+		key += mix64(h);
+	}
+	return key;
+}
+
+/**
+ * The keys of every linkage tried, valid or not. A power-of-two table
+ * with linear probing, grown at half full; 0 marks an empty slot.
+ */
+typedef struct
+{
+	uint64_t *slot;
+	size_t size, count;
+} Key_set;
+
+static void key_set_insert(Key_set *ks, uint64_t key)
+{
+	size_t i = key & (ks->size - 1);
+	while (0 != ks->slot[i]) i = (i + 1) & (ks->size - 1);
+	ks->slot[i] = key;
+}
+
+static void key_set_grow(Key_set *ks)
+{
+	Key_set old = *ks;
+	ks->size = (0 == old.size) ? 1024 : 2 * old.size;
+	ks->slot = calloc(ks->size, sizeof(uint64_t));
+	for (size_t i = 0; i < old.size; i++)
+		if (0 != old.slot[i]) key_set_insert(ks, old.slot[i]);
+	free(old.slot);
+}
+
+/** Add \p key. Return true if it was there already. */
+static bool key_set_add(Key_set *ks, uint64_t key)
+{
+	if (0 == key) key = 1; /* 0 marks an empty slot. */
+	if (2 * (ks->count + 1) > ks->size) key_set_grow(ks);
+
+	size_t i = key & (ks->size - 1);
+	for (; 0 != ks->slot[i]; i = (i + 1) & (ks->size - 1))
+		if (key == ks->slot[i]) return true;
+	ks->slot[i] = key;
+	ks->count++;
+	return false;
+}
+
 #define D_PL 7
 /**
  * This fills the linkage array with morphologically-acceptable
@@ -182,6 +253,8 @@ static void process_linkages(Sentence sent, extractor_t* pex,
 	sent->num_valid_linkages = 0;
 	size_t N_invalid_morphism = 0;
 	size_t N_pp_violations = 0;
+	size_t N_repeats = 0;
+	Key_set tried = {0};
 
 	int itry = 0;
 	size_t in = 0;
@@ -278,6 +351,18 @@ static void process_linkages(Sentence sent, extractor_t* pex,
 
 		if (cost_order && (NULL != pp))
 		{
+			/* The same links as a linkage already tried. Post-processing
+			 * reads only the links, so it gets the same verdict, and the
+			 * earlier one cost no more. Drop it as a violation is dropped
+			 * below. */
+			if (key_set_add(&tried, link_set_key(lkg)))
+			{
+				N_repeats++;
+				free_linkage(lkg);
+				need_init = true;
+				continue;
+			}
+
 			/* is_long is false: pruning the rules needs a scan of every
 			 * linkage first, which post_process_lkgs() does. The call
 			 * marks the rules pruned, so restore the mark, or
@@ -303,6 +388,7 @@ static void process_linkages(Sentence sent, extractor_t* pex,
 
 	/* The last one was alloced, but never actually used. Free it. */
 	if (!need_init) free_linkage(&sent->lnkages[in]);
+	free(tried.slot);
 
 	sent->num_valid_linkages = in;
 
@@ -317,7 +403,8 @@ static void process_linkages(Sentence sent, extractor_t* pex,
 		        itry + (itry != maxtries));
 		if (cost_order)
 			lgdebug(0, "Info: %zu linkages in cost order were dropped "
-			        "for P.P. violations\n", N_pp_violations);
+			        "for P.P. violations, and %zu for repeating the links "
+			        "of one already tried\n", N_pp_violations, N_repeats);
 	}
 }
 
