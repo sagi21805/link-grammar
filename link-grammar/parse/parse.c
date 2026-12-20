@@ -23,6 +23,7 @@
 #include "linkage/sane.h"
 #include "parse.h"
 #include "post-process/post-process.h"
+#include "post-process/pp-structures.h" // Postprocessor_s
 #include "preparation.h"
 #include "prune.h"
 #include "resources.h"
@@ -157,6 +158,77 @@ static bool optional_word_exists(Sentence sent)
 	return false;
 }
 
+/** splitmix64's finaliser, so a sum of hashes mixes well. */
+static uint64_t mix64(uint64_t z)
+{
+	z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+	z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+	return z ^ (z >> 31);
+}
+
+/**
+ * The links of a linkage as one number, the same whatever order
+ * extract_links() produced them in, since it's a sum of one hash per
+ * link. Each name is hashed by its bytes, not its string-set address,
+ * so the key doesn't depend on where the allocator put it, and the
+ * same input always drops the same linkages.
+ */
+static uint64_t link_set_key(const Linkage lkg)
+{
+	uint64_t key = 0;
+	for (LinkIdx i = 0; i < lkg->num_links; i++)
+	{
+		const Link *l = &lkg->link_array[i];
+		uint64_t h = 14695981039346656037ull;     /* FNV-1a over the name */
+		for (const char *c = l->link_name; *c != '\0'; c++)
+			h = (h ^ (unsigned char)*c) * 1099511628211ull;
+		h ^= ((uint64_t)l->lw << 32) | l->rw;
+		key += mix64(h);
+	}
+	return key;
+}
+
+/**
+ * The keys of every linkage tried, valid or not. A power-of-two table
+ * with linear probing, grown at half full; 0 marks an empty slot.
+ */
+typedef struct
+{
+	uint64_t *slot;
+	size_t size, count;
+} Key_set;
+
+static void key_set_insert(Key_set *ks, uint64_t key)
+{
+	size_t i = key & (ks->size - 1);
+	while (0 != ks->slot[i]) i = (i + 1) & (ks->size - 1);
+	ks->slot[i] = key;
+}
+
+static void key_set_grow(Key_set *ks)
+{
+	Key_set old = *ks;
+	ks->size = (0 == old.size) ? 1024 : 2 * old.size;
+	ks->slot = calloc(ks->size, sizeof(uint64_t));
+	for (size_t i = 0; i < old.size; i++)
+		if (0 != old.slot[i]) key_set_insert(ks, old.slot[i]);
+	free(old.slot);
+}
+
+/** Add \p key. Return true if it was there already. */
+static bool key_set_add(Key_set *ks, uint64_t key)
+{
+	if (0 == key) key = 1; /* 0 marks an empty slot. */
+	if (2 * (ks->count + 1) > ks->size) key_set_grow(ks);
+
+	size_t i = key & (ks->size - 1);
+	for (; 0 != ks->slot[i]; i = (i + 1) & (ks->size - 1))
+		if (key == ks->slot[i]) return true;
+	ks->slot[i] = key;
+	ks->count++;
+	return false;
+}
+
 #define D_PL 7
 /**
  * This fills the linkage array with morphologically-acceptable
@@ -172,8 +244,17 @@ static void process_linkages(Sentence sent, extractor_t* pex,
 	bool pick_randomly = sent->overflowed ||
 	    (sent->num_linkages_found > (int) opts->linkage_limit);
 
+	/* In cost order (see extract_links()), the cheapest linkages often
+	 * violate a post-processing rule. Post-process each one here, and
+	 * let only the valid ones take a place in the linkage limit. */
+	bool cost_order = pick_randomly && !IS_GENERATION(sent->dict);
+	Postprocessor *pp = sent->postprocessor;
+
 	sent->num_valid_linkages = 0;
 	size_t N_invalid_morphism = 0;
+	size_t N_pp_violations = 0;
+	size_t N_repeats = 0;
+	Key_set tried = {0};
 
 	int itry = 0;
 	size_t in = 0;
@@ -207,8 +288,19 @@ static void process_linkages(Sentence sent, extractor_t* pex,
 	bool need_sane_morphism = !IS_GENERATION(sent->dict) ||
 	                          optional_word_exists(sent);
 	bool need_init = true;
+/* As post_process_lkgs() checks it: every TCD linkages, since
+ * resources_exhausted() reads the clock. */
+#define TCD 512
+
 	for (itry=0; itry<maxtries; itry++)
 	{
+		/* Cost order can try MAX_TRIES linkages after the limit, so honour
+		 * !timeout. The break comes before this linkage is set up, so
+		 * need_init and the free after the loop still hold. */
+		if (cost_order && ((TCD-1) == itry%TCD) &&
+		    resources_exhausted(opts->resources))
+			break;
+
 		Linkage lkg = &sent->lnkages[in];
 		Linkage_info * lifo = &lkg->lifo;
 
@@ -221,7 +313,7 @@ static void process_linkages(Sentence sent, extractor_t* pex,
 			partial_init_linkage(sent, lkg, sent->length);
 			need_init = false;
 		}
-		extract_links(pex, lkg);
+		if (!extract_links(pex, lkg)) break; /* No more linkages. */
 		compute_link_names(lkg, sent->string_set);
 
 		if (verbosity_level(+D_PL))
@@ -257,6 +349,39 @@ static void process_linkages(Sentence sent, extractor_t* pex,
 		if (IS_GENERATION(sent->dict))
 			compute_generated_words(sent, lkg);
 
+		if (cost_order && (NULL != pp))
+		{
+			/* The same links as a linkage already tried. Post-processing
+			 * reads only the links, so it gets the same verdict, and the
+			 * earlier one cost no more. Drop it as a violation is dropped
+			 * below. */
+			if (key_set_add(&tried, link_set_key(lkg)))
+			{
+				N_repeats++;
+				free_linkage(lkg);
+				need_init = true;
+				continue;
+			}
+
+			/* is_long is false: pruning the rules needs a scan of every
+			 * linkage first, which post_process_lkgs() does. The call
+			 * marks the rules pruned, so restore the mark, or
+			 * post_process_lkgs() would never prune them. */
+			bool pruned = pp->q_pruned_rules;
+			do_post_process(pp, lkg, /*is_long*/false);
+			pp->q_pruned_rules = pruned;
+			post_process_free_data(&pp->pp_data);
+			if (NULL != pp->violation)
+			{
+				/* Drop it, and build the next one in its place. */
+				N_pp_violations++;
+				free_linkage(lkg);
+				need_init = true;
+				continue;
+			}
+			lifo->pp_checked = true;
+		}
+
 		need_init = true;
 		in++;
 		if (in >= sent->num_linkages_alloced) break;
@@ -264,6 +389,7 @@ static void process_linkages(Sentence sent, extractor_t* pex,
 
 	/* The last one was alloced, but never actually used. Free it. */
 	if (!need_init) free_linkage(&sent->lnkages[in]);
+	free(tried.slot);
 
 	sent->num_valid_linkages = in;
 
@@ -276,6 +402,10 @@ static void process_linkages(Sentence sent, extractor_t* pex,
 		lgdebug(0, "Info: sane_morphism(): %zu of %d linkages had "
 		        "invalid morphology construction\n", N_invalid_morphism,
 		        itry + (itry != maxtries));
+		if (cost_order)
+			lgdebug(0, "Info: %zu linkages in cost order were dropped "
+			        "for P.P. violations, and %zu for repeating the links "
+			        "of one already tried\n", N_pp_violations, N_repeats);
 	}
 }
 
