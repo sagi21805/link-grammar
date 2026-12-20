@@ -215,8 +215,19 @@ static void process_linkages(Sentence sent, extractor_t* pex,
 	bool need_sane_morphism = !IS_GENERATION(sent->dict) ||
 	                          optional_word_exists(sent);
 	bool need_init = true;
+/* As post_process_lkgs() checks it: every TCD linkages, since
+ * resources_exhausted() reads the clock. */
+#define TCD 512
+
 	for (itry=0; itry<maxtries; itry++)
 	{
+		/* Cost order can try MAX_TRIES linkages after the limit, so honour
+		 * !timeout. The break comes before this linkage is set up, so
+		 * need_init and the free after the loop still hold. */
+		if (cost_order && ((TCD-1) == itry%TCD) &&
+		    resources_exhausted(opts->resources))
+			break;
+
 		Linkage lkg = &sent->lnkages[in];
 		Linkage_info * lifo = &lkg->lifo;
 
