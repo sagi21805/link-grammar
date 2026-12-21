@@ -259,6 +259,7 @@ static void process_linkages(Sentence sent, extractor_t* pex,
 	int itry = 0;
 	size_t in = 0;
 	int maxtries;
+	int random_from = INT_MAX; /* The try at which cost order gives up. */
 
 	/* In the case of overflow, which will happen for some long
 	 * sentences, but is particularly common for the amy/ady random
@@ -274,7 +275,34 @@ static void process_linkages(Sentence sent, extractor_t* pex,
 	 */
 #define MAX_TRIES 250000
 
-	if (pick_randomly)
+	/* The cheapest linkages are nearly the same linkage. When a part they
+	 * share violates a post-processing rule, cost order goes through every
+	 * combination of the rest of the sentence before it changes that part,
+	 * which can take more than MAX_TRIES. Random picks change every part,
+	 * so they take over when cost order hasn't filled the limit. Both are
+	 * tries per linkage of the limit, 15000 and 2000 at the default 100. */
+#define COST_TRIES_PER_LINKAGE 150
+#define RANDOM_TRIES_PER_LINKAGE 20
+
+	if (cost_order)
+	{
+		/* size_t, since a limit near INT_MAX would overflow an int. */
+		size_t cost_tries = COST_TRIES_PER_LINKAGE * opts->linkage_limit;
+		size_t tries = cost_tries +
+		               RANDOM_TRIES_PER_LINKAGE * opts->linkage_limit;
+
+		if (tries < (size_t)sent->num_linkages_found)
+		{
+			maxtries = (int)tries;
+			random_from = (int)cost_tries;
+		}
+		else
+		{
+			/* Few enough to try every one of them in cost order. */
+			maxtries = sent->num_linkages_found;
+		}
+	}
+	else if (pick_randomly)
 	{
 		/* Try picking many more linkages, but not more than possible. */
 		maxtries = MIN((int) sent->num_linkages_alloced + MAX_TRIES,
@@ -294,12 +322,14 @@ static void process_linkages(Sentence sent, extractor_t* pex,
 
 	for (itry=0; itry<maxtries; itry++)
 	{
-		/* Cost order can try MAX_TRIES linkages after the limit, so honour
+		/* A high limit allows many tries in cost order, so honour
 		 * !timeout. The break comes before this linkage is set up, so
 		 * need_init and the free after the loop still hold. */
 		if (cost_order && ((TCD-1) == itry%TCD) &&
 		    resources_exhausted(opts->resources))
 			break;
+
+		if (itry == random_from) extractor_pick_randomly(pex);
 
 		Linkage lkg = &sent->lnkages[in];
 		Linkage_info * lifo = &lkg->lifo;
@@ -403,7 +433,7 @@ static void process_linkages(Sentence sent, extractor_t* pex,
 		        "invalid morphology construction\n", N_invalid_morphism,
 		        itry + (itry != maxtries));
 		if (cost_order)
-			lgdebug(0, "Info: %zu linkages in cost order were dropped "
+			lgdebug(0, "Info: %zu linkages were dropped "
 			        "for P.P. violations, and %zu for repeating the links "
 			        "of one already tried\n", N_pp_violations, N_repeats);
 	}

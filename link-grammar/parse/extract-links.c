@@ -1222,6 +1222,15 @@ static void list_kth_links(Linkage lkg, extractor_t *pex, Parse_set *set,
 }
 
 /**
+ * From now on, extract_links() answers a negative index with a random
+ * linkage rather than the next one in cost order.
+ */
+void extractor_pick_randomly(extractor_t *pex)
+{
+	pex->cost_order = false;
+}
+
+/**
  * Generate the list of all links of the index'th parsing of the
  * sentence.  For this to work, you must have already called parse, and
  * already built the whole_set.
